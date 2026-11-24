@@ -224,6 +224,7 @@ class TestSpyreRtCollectives(TestCase):
         rounds = self.world.bit_length() - 1
         self.assertEqual(code.count("torch.ops.spyre.tp_exchange_run("), rounds)
         self.assertEqual(code.count("torch.ops.spyre.tp_part_run("), rounds)
+        self.assertEqual(code.count("torch.ops.spyre.tp_own_run("), rounds)
         for round_ in range(rounds):
             for op in ("tp_exchange_run", "tp_part_run"):
                 self.assertEqual(

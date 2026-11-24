@@ -326,9 +326,17 @@ at::Tensor wait_work(const at::Tensor& tensor) {
 //    storage.
 //  - tp_part_run(acc, round): the round's partner's message of acc's
 //    exchange, borrowed from this card's window and laid out as acc.
-// The graph adds the partner's message to acc, and the last round's sum is the
-// collective's. Each rank names its own partner, so the graph is the same graph
-// on every rank, and both ranks of a pair add the same two values.
+//  - tp_own_run(acc): this rank's own value, a tensor of its own over acc's
+//    storage, laid out as acc. The round's add writes acc in place, so it reads
+//    this rank's value through tp_own_run as it reads the partner's through
+//    tp_part_run: a layout change the graph inserts on an add's input (as at
+//    fp8) then lands on a buffer of its own, never on the buffer the add
+//    writes.
+// The graph adds the two and writes the sum back into acc: acc is the
+// collective's buffer in every round, so every round sends that buffer, whose
+// device layout its producer fixed. Each rank names its own partner, so the
+// graph is the same graph on every rank, and both ranks of a pair add the same
+// two values.
 
 std::unordered_map<const c10::StorageImpl*, uint8_t>& exchanged() {
   static std::unordered_map<const c10::StorageImpl*, uint8_t> m;
@@ -373,6 +381,8 @@ at::Tensor tp_part_run(const at::Tensor& acc, int64_t, int64_t round) {
                      get_composite_address(acc)->size.raw);
 }
 
+at::Tensor tp_own_run(const at::Tensor& acc, int64_t) { return acc.alias(); }
+
 }  // namespace spyre::rt_ccl
 
 TORCH_LIBRARY(spyre, m) {
@@ -413,6 +423,8 @@ TORCH_LIBRARY(spyre, m) {
       "-> Tensor");
   m.def("tp_exchange_run(Tensor(a!) acc, int plan_handle, int round) -> ()");
   m.def("tp_part_run(Tensor acc, int plan_handle, int round) -> Tensor");
+  // A view of acc (the output is acc's own storage), declared as one.
+  m.def("tp_own_run(Tensor(a) acc, int plan_handle) -> Tensor(a)");
 }
 
 TORCH_LIBRARY_IMPL(spyre, PrivateUse1, m) {
@@ -423,6 +435,7 @@ TORCH_LIBRARY_IMPL(spyre, PrivateUse1, m) {
   m.impl("reducescatter_run", &spyre::rt_ccl::reducescatter_run);
   m.impl("tp_exchange_run", &spyre::rt_ccl::tp_exchange_run);
   m.impl("tp_part_run", &spyre::rt_ccl::tp_part_run);
+  m.impl("tp_own_run", &spyre::rt_ccl::tp_own_run);
 }
 
 namespace c10d {

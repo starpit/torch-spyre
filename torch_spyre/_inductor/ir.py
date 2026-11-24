@@ -1138,6 +1138,33 @@ class TpPartKernel(SpyreCollectiveKernel):
         return f"torch.ops.spyre.tp_part_run({input_name}, {plan_var}, {round_})"
 
 
+class TpOwnKernel(SpyreCollectiveKernel):
+    """The spyre_rt build's in-graph all-reduce: one round's own value.
+
+    ``tp_own_run(acc)`` gives this rank's own value of ``acc`` as a tensor of
+    its own over acc's storage, laid out as ``acc`` (propagate_layouts gives
+    it acc's layouts, as it does ``TpPartKernel``'s). The round's add writes
+    ``acc`` in place, so it reads the own value through this node, as it reads
+    the partner's through ``TpPartKernel``: a restickify the graph inserts on
+    an add's input then lands on this node's buffer, never on the buffer the
+    add mutates. Created with ``create_out_of_place`` on
+    ``_c10d_functional.broadcast`` (same shape, stride and dtype as ``acc``);
+    ``constant_args`` are ``(round, group_name)``, the round whose add reads it.
+    """
+
+    plan_prefix = "tpo"
+
+    def _plan_call(self, num_elems: int, dtype_code: int) -> str:
+        _, group_name = self.constant_args
+        return (
+            f"torch.ops.spyre.allreduce_plan("
+            f"{num_elems}, {dtype_code}, 'sum', '{group_name}')"
+        )
+
+    def _run_call(self, input_name: str, plan_var: str) -> str:
+        return f"torch.ops.spyre.tp_own_run({input_name}, {plan_var})"
+
+
 class WaitKernel(ir._WaitKernel):
     """``_c10d_functional.wait_tensor`` — blocks until the collective completes.
 

@@ -116,3 +116,8 @@ if torch._C._dispatch_has_kernel("spyre::tp_part_run"):
         return torch.empty_strided(
             acc.shape, acc.stride(), dtype=acc.dtype, device=acc.device
         )
+
+    @torch.library.register_fake("spyre::tp_own_run")
+    def _(acc: torch.Tensor, plan_handle: int) -> torch.Tensor:
+        """A view of acc, as the schema declares (Tensor(a) -> Tensor(a))."""
+        return acc.alias()

@@ -69,6 +69,7 @@ from .ir import (
     SpyreArangeFallback,
     SpyreReduction,
     TpExchangeKernel,
+    TpOwnKernel,
     TpPartKernel,
     WaitKernel,
     copy_back_view,
@@ -3977,29 +3978,32 @@ def _all_reduce_inplace(tensor, reduce_op, group_name):
         # spyre-comms' AllReduce_PairwisePow2 (src/coll/allreduce.cpp): round r
         # sends the running sum to this rank's partner of the round (rank ^ 2^r,
         # which tp_exchange_run names, so the graph is every rank's), reads the
-        # partner's, and adds it. One add per buffer: split_multi_ops would split
-        # a chain into single-op buffers itself, and it can only re-derive an op
-        # whose inputs have FX nodes, which the parts (extern outputs) do not;
-        # each round's exchange and part sit between two adds, so every add is
-        # its own SuperDSC bundle. The last round's add writes the collective's
-        # buffer.
-        rounds = world.bit_length() - 1
-        acc = tensor
-        for round_ in range(rounds):
-            TpExchangeKernel.create_inplace(
-                _c10d.broadcast_.default, acc, round_, group_name
-            )
-            partner = ir.TensorBox.create(
-                TpPartKernel.create_out_of_place(
-                    _c10d.broadcast.default, acc, round_, group_name
+        # partner's, and adds it. The running sum lives in the collective's own
+        # buffer: every round's add writes it back in place, so every round
+        # sends that buffer, whose device layout its producer fixed (a fresh
+        # sum buffer would take whatever layout the planner gives the add, at
+        # fp8 a padded one past the landing slot). The add reads both values
+        # through extern nodes of their own (TpOwnKernel, TpPartKernel), never
+        # the buffer it writes, so a restickify the planner puts on an add's
+        # input (as at fp8) never lands on its mutation target. One add per
+        # buffer: split_multi_ops would split a chain into single-op buffers
+        # itself, and it can only re-derive an op whose inputs have FX nodes,
+        # which the extern outputs do not; each round's exchange and reads sit
+        # between two adds, so every add is its own SuperDSC bundle.
+        def borrowed(kernel, round_):
+            return ir.TensorBox.create(
+                kernel.create_out_of_place(
+                    _c10d.broadcast.default, tensor, round_, group_name
                 )
             )
-            total = lowering.add(acc, partner)
-            if round_ + 1 < rounds:
-                total.realize()
-                acc = total
-            else:
-                _build_mutation_lowering(total, tensor)
+
+        for round_ in range(world.bit_length() - 1):
+            TpExchangeKernel.create_inplace(
+                _c10d.broadcast_.default, tensor, round_, group_name
+            )
+            own = borrowed(TpOwnKernel, round_)
+            partner = borrowed(TpPartKernel, round_)
+            _build_mutation_lowering(lowering.add(own, partner), tensor)
     if mutation_target is not None:
         # Tag the temporary buffer the kernel mutates; the wait lowering finds
         # it through the waited tensor's alias chain and copies it back.
