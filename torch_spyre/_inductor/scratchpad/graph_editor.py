@@ -66,12 +66,13 @@ from torch_spyre._inductor.pass_utils import origin_in_graph
 # only through ``codegen_reference``/``get_layout``.  An in-place one's result
 # lives in that operand (``create_inplace`` returns it), so the rewrite repoints
 # the operand, the collective's ``MutationOutput``, its waits and every later
-# reader together.  The spyre_rt build's in-graph all-reduce is three kinds of
-# access of the one operand: TpExchangeKernel (in place, as AllReduceKernel),
-# one TpPartKernel per rank (out of place; it reads the operand's address and
-# layout), and the last add's whole-buffer write (see
-# ``_is_whole_mutation_write``).  all_gather and broadcast are out of place and
-# have no test reading a loop carry yet.
+# reader together.  The spyre_rt build's in-graph all-reduce (PairwisePow2
+# rounds) accesses its operand as: round 0's TpExchangeKernel (in place, as
+# AllReduceKernel) and TpPartKernel (out of place; it reads the operand's
+# address and layout), round 0's add (a loop that reads it), and the last
+# round's add, the whole-buffer write (see ``_is_whole_mutation_write``).
+# all_gather and broadcast are out of place and have no test reading a loop
+# carry yet.
 _REWRITABLE_COLLECTIVES = (AllReduceKernel, TpExchangeKernel, TpPartKernel)
 
 
@@ -547,18 +548,19 @@ class GraphEditor:
 
     @staticmethod
     def _is_whole_mutation_write(op: Operation, name: str) -> bool:
-        """A Pointwise loop that writes ``name`` through a ``MutationLayout``
-        and does not read it: retargeting the layout at another buffer of the
-        same addressing is its whole rewrite.  The spyre_rt build's in-graph
-        all-reduce writes its sum back this way (lowering's
-        ``_build_mutation_lowering``)."""
+        """A Pointwise loop that writes ``name`` through a ``MutationLayout``:
+        retargeting the layout at another buffer of the same addressing, and
+        renaming the loop's own loads of ``name`` (an in-place loop reads what
+        it writes), is its whole rewrite, so it reads and writes the new buffer
+        alike.  The spyre_rt build's in-graph all-reduce writes its sum back
+        this way (lowering's ``_build_mutation_lowering``); at two ranks its one
+        round's add reads the collective's operand itself."""
         layout = getattr(op, "layout", None)
         return (
             GraphEditor.is_rewritable_consumer(op)
             and isinstance(op.data, Pointwise)
             and isinstance(layout, MutationLayoutSHOULDREMOVE)
             and layout.get_buffer().get_name() == name
-            and name not in op.get_read_names()
         )
 
     def replace_post_loop_accesses(
@@ -584,6 +586,8 @@ class GraphEditor:
         for op in accesses:
             if self._is_whole_mutation_write(op, old_name):
                 self._retarget_mutation_write(op, old_name, new)
+                if old_name in op.get_read_names():
+                    self._replace_loop_input(op, old_name, new_name)
             elif self.is_rewritable_consumer(op):
                 self._replace_loop_input(op, old_name, new_name)
             else:

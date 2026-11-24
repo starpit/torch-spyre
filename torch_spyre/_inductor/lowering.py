@@ -3950,10 +3950,12 @@ def _in_graph_all_reduce_world(reduce_op, group_name):
     """The world size when the graph sums this all-reduce itself, else None.
 
     The spyre_rt build (csrc/distributed_rt) registers ``spyre::tp_part_run``.
-    Its all-reduce (sum) over a group of two ranks or more is an exchange, then
-    every rank's part read from this card's window, summed by the graph in rank
-    order: one kernel with the layouts the graph knows, where eager adds write
-    the default layout and need a copy back.
+    Its all-reduce (sum) over a group of two ranks or more is spyre-comms'
+    AllReduce_PairwisePow2: log2(world) rounds, each an exchange with the
+    round's partner, the partner's part read from this card's window, and the
+    graph's own add, in kernels with the layouts the graph knows, where eager
+    adds write the default layout and need a copy back. The world is a power
+    of two (the link refuses any other).
     """
     if reduce_op != "sum" or not torch._C._dispatch_has_kernel("spyre::tp_part_run"):
         return None
@@ -3972,29 +3974,32 @@ def _all_reduce_inplace(tensor, reduce_op, group_name):
             _c10d.all_reduce_.default, tensor, reduce_op, group_name
         )
     else:
-        TpExchangeKernel.create_inplace(
-            _c10d.all_reduce_.default, tensor, reduce_op, group_name
-        )
-        def part(rank):
-            return ir.TensorBox.create(
+        # spyre-comms' AllReduce_PairwisePow2 (src/coll/allreduce.cpp): round r
+        # sends the running sum to this rank's partner of the round (rank ^ 2^r,
+        # which tp_exchange_run names, so the graph is every rank's), reads the
+        # partner's, and adds it. One add per buffer: split_multi_ops would split
+        # a chain into single-op buffers itself, and it can only re-derive an op
+        # whose inputs have FX nodes, which the parts (extern outputs) do not;
+        # each round's exchange and part sit between two adds, so every add is
+        # its own SuperDSC bundle. The last round's add writes the collective's
+        # buffer.
+        rounds = world.bit_length() - 1
+        acc = tensor
+        for round_ in range(rounds):
+            TpExchangeKernel.create_inplace(
+                _c10d.broadcast_.default, acc, round_, group_name
+            )
+            partner = ir.TensorBox.create(
                 TpPartKernel.create_out_of_place(
-                    _c10d.broadcast.default, tensor, rank, group_name
+                    _c10d.broadcast.default, acc, round_, group_name
                 )
             )
-
-        # One add per buffer: split_multi_ops would split a chain into single-op
-        # buffers itself, and it can only re-derive an op whose inputs have FX
-        # nodes, which the parts (extern outputs) do not. Each part is read
-        # right before its add, so the extern between two adds keeps every add
-        # its own SuperDSC bundle (spyre_fuse_nodes bundles a contiguous run of
-        # device ops; one bundle of world-1 adds was 3x slower than single adds
-        # at 4 rows, tp_compiled_cost.py). The last add writes the collective's
-        # buffer.
-        total = part(0)
-        for rank in range(1, world - 1):
-            total = lowering.add(total, part(rank))
-            total.realize()
-        _build_mutation_lowering(lowering.add(total, part(world - 1)), tensor)
+            total = lowering.add(acc, partner)
+            if round_ + 1 < rounds:
+                total.realize()
+                acc = total
+            else:
+                _build_mutation_lowering(total, tensor)
     if mutation_target is not None:
         # Tag the temporary buffer the kernel mutates; the wait lowering finds
         # it through the waited tensor's alias chain and copies it back.

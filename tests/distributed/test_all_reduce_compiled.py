@@ -82,8 +82,9 @@ DEVICE = torch.device(f"spyre:{os.getenv('RANK', '0')}")
 C10D_BACKEND = "spyreccl"
 _GROUP_NAME = "default"
 # The compiled all_reduce's run call. With spyre-comms it is allreduce_run. The
-# spyre_rt build (which registers spyre::tp_part_run) sums the parts in the graph
-# itself: tp_exchange_run, then one tp_part_run per rank, then the graph's adds.
+# spyre_rt build (which registers spyre::tp_part_run) sums in the graph itself,
+# spyre-comms' AllReduce_PairwisePow2: per round tp_exchange_run with the round's
+# partner, its tp_part_run, then the graph's add.
 _IN_GRAPH_SUM = torch._C._dispatch_has_kernel("spyre::tp_part_run")
 _AR_RUN = "tp_exchange_run(" if _IN_GRAPH_SUM else "allreduce_run("
 

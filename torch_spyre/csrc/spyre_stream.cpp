@@ -526,6 +526,14 @@ void SpyreStream::tpWait(const spyre_rt::Runtime& rt, uint8_t parity) const {
   });
 }
 
+void SpyreStream::tpWaitFor(const spyre_rt::Runtime& rt, uint8_t from,
+                            uint8_t parity) const {
+  RECORD_FUNCTION("launch::TpWaitFor", {});
+  spyre_rt::vendor([&](spyre_rt::Thrown& t) {
+    resolveRuntimeHandle()->tp_wait_for(t, rt, from, parity);
+  });
+}
+
 void SpyreStream::launch(const JobPlan& plan,
                          const std::vector<at::Tensor>& args,
                          std::vector<SymbolicArg> symbolic_args) const {

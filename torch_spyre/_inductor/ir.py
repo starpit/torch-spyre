@@ -1088,36 +1088,40 @@ class AllReduceKernel(SpyreCollectiveKernel):
 
 
 class TpExchangeKernel(SpyreCollectiveKernel):
-    """The spyre_rt build's in-graph all-reduce, step 1 of 2.
+    """The spyre_rt build's in-graph all-reduce: one round's exchange.
 
-    ``tp_exchange_run`` puts the input's message in this card's own landing
-    slot and in every peer's, then waits for every peer's. Created with
-    ``create_inplace`` as ``AllReduceKernel`` is: a ``NoneLayout`` node with a
-    ``MutationOutput`` on the input, which orders every part read after it.
+    The all-reduce is spyre-comms' AllReduce_PairwisePow2, log2(world) rounds.
+    ``tp_exchange_run(acc, round)`` sends the running sum ``acc`` to this
+    rank's partner of the round (rank ^ 2^round) and waits for the partner's.
+    Created with ``create_inplace`` on ``_c10d_functional.broadcast_`` (same
+    shape, and its int argument is the round): a ``NoneLayout`` node with a
+    ``MutationOutput`` on ``acc``, which orders the round's part read after it.
+    ``constant_args`` are ``(round, group_name)``.
     """
 
     plan_prefix = "tpx"
 
     def _plan_call(self, num_elems: int, dtype_code: int) -> str:
-        reduce_op, group_name = self.constant_args
+        _, group_name = self.constant_args
         return (
             f"torch.ops.spyre.allreduce_plan("
-            f"{num_elems}, {dtype_code}, '{reduce_op}', '{group_name}')"
+            f"{num_elems}, {dtype_code}, 'sum', '{group_name}')"
         )
 
     def _run_call(self, input_name: str, plan_var: str) -> str:
-        return f"torch.ops.spyre.tp_exchange_run({input_name}, {plan_var})"
+        round_, _ = self.constant_args
+        return f"torch.ops.spyre.tp_exchange_run({input_name}, {plan_var}, {round_})"
 
 
 class TpPartKernel(SpyreCollectiveKernel):
-    """The spyre_rt build's in-graph all-reduce, step 2 of 2.
+    """The spyre_rt build's in-graph all-reduce: one round's part.
 
-    ``tp_part_run`` gives rank ``part``'s message of the input's last exchange,
-    read from this card's window and laid out as the input: propagate_layouts
-    gives it the input buffer's layouts, as it does ``BroadcastKernel``'s.
+    ``tp_part_run(acc, round)`` gives the round's partner's message of acc's
+    exchange, read from this card's window and laid out as ``acc``:
+    propagate_layouts gives it acc's layouts, as it does ``BroadcastKernel``'s.
     Created with ``create_out_of_place`` on ``_c10d_functional.broadcast``
-    (same shape, stride and dtype as the input); ``constant_args`` are
-    ``(part, group_name)``. The graph sums the parts itself.
+    (same shape, stride and dtype as ``acc``); ``constant_args`` are
+    ``(round, group_name)``. The graph adds it to ``acc`` itself.
     """
 
     plan_prefix = "tpp"
@@ -1130,8 +1134,8 @@ class TpPartKernel(SpyreCollectiveKernel):
         )
 
     def _run_call(self, input_name: str, plan_var: str) -> str:
-        part, _ = self.constant_args
-        return f"torch.ops.spyre.tp_part_run({input_name}, {plan_var}, {part})"
+        round_, _ = self.constant_args
+        return f"torch.ops.spyre.tp_part_run({input_name}, {plan_var}, {round_})"
 
 
 class WaitKernel(ir._WaitKernel):

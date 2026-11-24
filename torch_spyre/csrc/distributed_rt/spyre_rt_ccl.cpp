@@ -21,12 +21,15 @@
 //    card's PCI address through the group's Store, reads every rank's,
 //    links (tp_link), then publishes its landing window and installs every
 //    peer's.
-//  - all-reduce (sum): send this rank's tensor into every peer's slot for it,
-//    wait for every peer's, then sum on device IN RANK ORDER (part 0 + part 1
-//    + ...). Every rank adds in the same order, so every rank holds the same
-//    bits.
-//  - all-gather: the same send and wait, then the parts concatenated in rank
-//    order.
+//  - all-reduce (sum): spyre-comms' AllReduce_PairwisePow2
+//    (src/coll/allreduce.cpp), its point-to-point default. log2(world) rounds:
+//    in the round of `step` (1, 2, 4, ...) this rank and rank ^ step swap
+//    their running sums, and each adds the other's to its own on device. Both
+//    ranks of a pair add the same two values, and addition commutes, so they
+//    hold the same bits after every round, and after the last every rank holds
+//    the same sum. The world is a power of two.
+//  - all-gather: this rank's tensor into every peer's slot for it, the wait
+//    for every peer's, then the parts concatenated in rank order.
 // The eager c10d backend (spyreccl) and the compiled path's plan/run ops
 // (spyre::allreduce_plan / allreduce_run, ...) share these two bodies.
 // Broadcast and reduce-scatter are refused by name: spyre-inference's
@@ -101,8 +104,10 @@ std::string key(const char* what, int rank) {
 void link(c10d::Store& store, int rank, int size) {
   auto& w = world();
   std::lock_guard<std::mutex> lock(w.mu);
-  TORCH_CHECK(size >= 2 && size <= 64, "spyreccl: a group of ", size,
-              " ranks; the card-to-card link holds 2..64");
+  TORCH_CHECK(size >= 2 && size <= 64 && (size & (size - 1)) == 0,
+              "spyreccl: a group of ", size,
+              " ranks; the card-to-card link holds a power of two in 2..64 "
+              "(the all-reduce is spyre-comms' AllReduce_PairwisePow2)");
   auto& rt = runtime();
   // 1. Every rank's card, in rank order, through this group's own Store.
   store.set(key("pci", rank), bytes_of(std::string(rt.card_pci())));
@@ -204,14 +209,21 @@ spyre_rt::DeviceView whole_storage(const at::Tensor& t, const char* op) {
   return *view;
 }
 
-// Sends `t` to every peer at the next parity and waits for every peer's.
-// Returns the parity, for reading the slots.
-uint8_t exchange(const at::Tensor& t, spyre_rt::DeviceView src) {
+// The parity of the next collective. Every rank calls the collectives in one
+// order, so collective n is at parity n % 2 on every rank.
+uint8_t next_parity() {
   auto& w = world();
   TORCH_CHECK(w.size >= 2,
               "spyreccl: a collective before the process group's backend "
               "linked this card");
-  const auto parity = static_cast<uint8_t>(w.collectives++ % 2);
+  return static_cast<uint8_t>(w.collectives++ % 2);
+}
+
+// Sends `t` to every peer at the next parity and waits for every peer's.
+// Returns the parity, for reading the slots.
+uint8_t exchange(const at::Tensor& t, spyre_rt::DeviceView src) {
+  auto& w = world();
+  const auto parity = next_parity();
   auto stream = getCurrentStream(t.device());
   auto& rt = runtime();
   for (int peer = 0; peer < w.size; ++peer) {
@@ -223,15 +235,22 @@ uint8_t exchange(const at::Tensor& t, spyre_rt::DeviceView src) {
   return parity;
 }
 
+// spyre-comms' AllReduce_PairwisePow2: in the round of `step`, this rank sends
+// its running sum to rank ^ step, waits for that partner's, and adds it to its
+// own. The partner of each round is another rank, so each round's message
+// lands in its own slot of this collective's parity.
 const at::Tensor& all_reduce_sum(const at::Tensor& input) {
-  const auto src = whole_storage(input, "all_reduce");
-  const auto parity = exchange(input, src);
   auto& w = world();
-  at::Tensor acc;
-  for (int r = 0; r < w.size; ++r) {
-    at::Tensor part =
-        r == w.rank ? input : slot_tensor(r, parity, input, src.size.raw);
-    acc = acc.defined() ? at::add(acc, part) : part;
+  const auto parity = next_parity();
+  auto stream = getCurrentStream(input.device());
+  auto& rt = runtime();
+  at::Tensor acc = input;
+  for (int step = 1; step < w.size; step *= 2) {
+    const auto partner = static_cast<uint8_t>(w.rank ^ step);
+    const auto src = whole_storage(acc, "all_reduce");
+    stream.tpSend(rt, partner, parity, src);
+    stream.tpWaitFor(rt, partner, parity);
+    acc = at::add(acc, slot_tensor(partner, parity, acc, src.size.raw));
   }
   input.copy_(acc);
   return input;
@@ -294,46 +313,64 @@ at::Tensor wait_work(const at::Tensor& tensor) {
 }
 
 // ---- the compiled path's in-graph all-reduce ------------------------------
-// The compiled graph sums the parts itself, in one kernel of its own, with the
-// device layouts it knows (an eager add or out= op writes the default layout,
-// and a graph buffer's layout is not always that). Two ops serve it:
-//  - tp_exchange_run(input): this rank's tensor into its OWN slot (a copy_,
-//    exact) and into every peer's slot for it, then the wait. Every part of
-//    the collective now sits in this card's window, so the graph reads part r
-//    from the window for every r and is the same graph on every rank. The
-//    parity is recorded against input's storage.
-//  - tp_part_run(input, part): rank `part`'s message of input's last
-//    exchange, borrowed from the window and laid out as input.
+// spyre-comms' AllReduce_PairwisePow2 (all_reduce_sum's rounds), with the
+// compiled graph's own adds, in kernels of its own with the device layouts it
+// knows (an eager add or out= op writes the default layout, and a graph
+// buffer's layout is not always that). Round `round` of log2(world) is two
+// ops and the graph's add:
+//  - tp_exchange_run(acc, round): this rank's running sum `acc` into its
+//    slot on the round's partner (rank ^ 2^round), then the wait for the
+//    partner's. Round 0 opens the collective's parity; every later round of it
+//    reuses that parity, since each round's partner is another rank and its
+//    message lands in its own slot. The parity is recorded against acc's
+//    storage.
+//  - tp_part_run(acc, round): the round's partner's message of acc's
+//    exchange, borrowed from this card's window and laid out as acc.
+// The graph adds the partner's message to acc, and the last round's sum is the
+// collective's. Each rank names its own partner, so the graph is the same graph
+// on every rank, and both ranks of a pair add the same two values.
 
 std::unordered_map<const c10::StorageImpl*, uint8_t>& exchanged() {
   static std::unordered_map<const c10::StorageImpl*, uint8_t> m;
   return m;
 }
 
-void tp_exchange_run(const at::Tensor& input, int64_t) {
-  const auto src = whole_storage(input, "all_reduce");
-  const auto parity = exchange(input, src);
-  // No peer writes this rank's own slot, so it is filled after the exchange.
+// The round's partner: rank ^ 2^round.
+uint8_t partner_of(int64_t round) {
   auto& w = world();
-  slot_tensor(w.rank, parity, input, src.size.raw).copy_(input);
-  std::lock_guard<std::mutex> lock(w.mu);
-  exchanged()[input.storage().unsafeGetStorageImpl()] = parity;
+  TORCH_CHECK(round >= 0 && round < 6 && (int64_t{1} << round) < w.size,
+              "spyreccl: all-reduce round ", round, " in a world of ", w.size);
+  return static_cast<uint8_t>(w.rank ^ (1 << round));
 }
 
-at::Tensor tp_part_run(const at::Tensor& input, int64_t, int64_t part) {
+void tp_exchange_run(const at::Tensor& acc, int64_t, int64_t round) {
+  const auto src = whole_storage(acc, "all_reduce");
+  const auto partner = partner_of(round);
   auto& w = world();
-  TORCH_CHECK(part >= 0 && part < w.size, "spyreccl: part ", part,
-              " in a world of ", w.size);
+  const auto parity = round == 0
+                          ? next_parity()
+                          : static_cast<uint8_t>((w.collectives - 1) % 2);
+  auto stream = getCurrentStream(acc.device());
+  auto& rt = runtime();
+  stream.tpSend(rt, partner, parity, src);
+  stream.tpWaitFor(rt, partner, parity);
+  std::lock_guard<std::mutex> lock(w.mu);
+  exchanged()[acc.storage().unsafeGetStorageImpl()] = parity;
+}
+
+at::Tensor tp_part_run(const at::Tensor& acc, int64_t, int64_t round) {
+  auto& w = world();
+  const auto partner = partner_of(round);
   uint8_t parity = 0;
   {
     std::lock_guard<std::mutex> lock(w.mu);
-    const auto it = exchanged().find(input.storage().unsafeGetStorageImpl());
+    const auto it = exchanged().find(acc.storage().unsafeGetStorageImpl());
     TORCH_CHECK(it != exchanged().end(),
                 "spyreccl: a part of a tensor this rank never exchanged");
     parity = it->second;
   }
-  return slot_tensor(static_cast<int>(part), parity, input,
-                     get_composite_address(input)->size.raw);
+  return slot_tensor(partner, parity, acc,
+                     get_composite_address(acc)->size.raw);
 }
 
 }  // namespace spyre::rt_ccl
@@ -374,8 +411,8 @@ TORCH_LIBRARY(spyre, m) {
   m.def(
       "reducescatter_run(Tensor input, int plan_handle, int group_size) "
       "-> Tensor");
-  m.def("tp_exchange_run(Tensor(a!) input, int plan_handle) -> ()");
-  m.def("tp_part_run(Tensor input, int plan_handle, int part) -> Tensor");
+  m.def("tp_exchange_run(Tensor(a!) acc, int plan_handle, int round) -> ()");
+  m.def("tp_part_run(Tensor acc, int plan_handle, int round) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(spyre, PrivateUse1, m) {

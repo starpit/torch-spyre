@@ -14,18 +14,20 @@
 
 """The spyre_rt build's card-to-card collectives (csrc/distributed_rt).
 
-The eager backend (all_reduce: the parts summed in rank order; all_gather)
-and the compiled path's in-graph all-reduce (the exchange, every rank's part
-read from this card's window, the graph's own adds) are checked against the
-CPU, against each other, and across ranks:
+The eager backend (all_reduce: spyre-comms' AllReduce_PairwisePow2, log2(world)
+rounds, each swapping the running sum with rank ^ 2^round; all_gather) and the
+compiled path's in-graph all-reduce (the same rounds: per round the exchange
+with the partner, the partner's part read from this card's window, the graph's
+own add) are checked against the CPU, against each other, and across ranks:
 
 - eager all_reduce and all_gather, exact against the CPU on data whose sums
-  are exact in fp16;
+  are exact in fp16 (so in any order);
 - every rank holds the same bits after an all_reduce of random data;
 - the compiled all-reduce, bit for bit the same as the compiled path with the
-  graph's own sum switched off (allreduce_run: the eager chain), on a plain
+  graph's own sum switched off (allreduce_run: the eager rounds), on a plain
   input and on a matmul's output (whose device layout is the graph's own);
-- the compiled code reads every rank's part once and calls no allreduce_run.
+- the compiled code exchanges and reads once per round, log2(world) rounds,
+  and calls no allreduce_run.
 
 Skipped unless the build registers spyre::tp_part_run (the spyre_rt build).
 
@@ -34,6 +36,7 @@ Usage:
 """
 
 import os
+import re
 
 import pytest
 import torch
@@ -211,15 +214,23 @@ class TestSpyreRtCollectives(TestCase):
         self.assertTrue(any(n.startswith("_C") and n.endswith(".so") for n in names))
         self.assertIn(torch_spyre_source_key(), CustomPostPasses().uuid())
 
-    def test_compiled_code_reads_every_part(self):
+    def test_compiled_code_exchanges_and_reads_once_per_round(self):
         def fn(x):
             return _all_reduce(x * 1.0)
 
         x = torch.ones(8, 4096, dtype=torch.float16, device=DEVICE)
         _, sources = run_and_get_code(torch.compile(fn, dynamic=False), x)
         code = "\n".join(sources)
-        self.assertEqual(code.count("torch.ops.spyre.tp_exchange_run("), 1)
-        self.assertEqual(code.count("torch.ops.spyre.tp_part_run("), self.world)
+        rounds = self.world.bit_length() - 1
+        self.assertEqual(code.count("torch.ops.spyre.tp_exchange_run("), rounds)
+        self.assertEqual(code.count("torch.ops.spyre.tp_part_run("), rounds)
+        for round_ in range(rounds):
+            for op in ("tp_exchange_run", "tp_part_run"):
+                self.assertEqual(
+                    len(re.findall(rf"{op}\(\w+, \w+, {round_}\)", code)),
+                    1,
+                    f"{op} of round {round_}:\n{code}",
+                )
         self.assertNotIn("torch.ops.spyre.allreduce_run(", code)
 
 
