@@ -279,14 +279,18 @@ void JobPlanBuilder::executeAllocate(const nlohmann::json& cmd) {
                      ->allocation));
 
   // The dynamic region (the vendor's segment-6 CompilerReserved allocation,
-  // torch-spyre #4264) is not yet ported to the spyre_rt bridge: refuse a
-  // plan that declares one, by name, at plan build — never silently drop
-  // it. The refusal goes when the bridge carries MemoryType::CompilerReserved
-  // and the compute launch's dynamic binding.
-  TORCH_CHECK(dynamic_size == 0,
-              "Allocate declared dynamic_size ", dynamic_size,
-              ": the spyre_rt runtime does not yet support dynamic regions "
-              "(segment 6); the stock flex runtime does");
+  // torch-spyre #4264): same directive shape as the static one, bound to
+  // MemoryType::CompilerReserved so the runtime places it in segment 6.
+  // Plan-lifetime, next to the static allocation (JobPlan::dynamic_allocation
+  // states the deviation from the stock per-launch free).
+  if (dynamic_size > 0) {
+    c10::DataPtr dynamic_ptr = allocator.allocate(
+        dynamic_size, spyre_rt::MemoryType::CompilerReserved,
+        {spyre_rt::DomainId{0}});
+    dynamic_allocation_.emplace(
+        std::move(*static_cast<SharedOwnerCtx*>(dynamic_ptr.get_context())
+                       ->allocation));
+  }
   dynamic_size_ = dynamic_size;
 }
 
@@ -817,6 +821,7 @@ std::unique_ptr<JobPlan> JobPlanBuilder::translateJobExecPlan() {
               {},                          // expected_input_shapes
               std::move(pinned_buffers),   // pinned_buffers
               std::move(inits_),
+              std::move(dynamic_allocation_),  // dynamic_allocation
               dynamic_size_});
 }
 

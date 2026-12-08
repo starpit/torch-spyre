@@ -321,26 +321,15 @@ struct LaunchContext {
 #endif
 
   /**
-   * @brief Device memory for the job's dynamic region (optional)
+   * @brief View of the job's dynamic region (empty when it has none)
    *
-   * Allocated at the JobPlan's first launch and reused by every later launch,
-   * unlike JobPlan::job_allocation which is allocated during PrepareKernel.
-   * The runtime maps this to segment 6 while the static allocation stays on
-   * segment 7.
-   *
-   * DEVIATION from stock torch-spyre (stated, not silent): the stock csrc
-   * allocates this region per launch and frees it through flex's completion
-   * callbacks, each compute op holding a refcount. The bridge has no
-   * completion callback, so the region is held for the JobPlan's lifetime
-   * instead. Correct because every Compute step is Dev-role and per-stream
-   * FIFO serializes them — no two launches are ever live in the region at
-   * once — and the region is freed with the plan. Costs dynamic_size bytes
-   * held per plan between launches.
-   *
-   * Holds the c10::DataPtr: its deleter returns the region to the runtime.
-   * Null when JobPlan::dynamic_size is 0.
+   * JobPlan::dynamic_allocation's view, seeded once per launch by
+   * SpyreStream::launch(). The runtime maps this to segment 6 while the
+   * static allocation stays on segment 7. JobPlanStepCompute::construct
+   * passes it to the compute launch; an empty view leaves segment 6
+   * unmapped.
    */
-  std::shared_ptr<c10::DataPtr> dynamic_alloc;
+  spyre_rt::DeviceView dynamic_view;
 
   // Reusable per-launch buffers, so a launch allocates nothing: the device
   // views bound to a compute step, and the host-compute argument vector.
@@ -751,9 +740,28 @@ struct JobPlan {
   std::vector<std::string> inits;
 
   /**
+   * @brief Owning allocation for the job's dynamic region (optional)
+   *
+   * The vendor's segment-6 CompilerReserved allocation (torch-spyre #4264),
+   * mapped by the runtime to segment 6 while job_allocation's static region
+   * stays on segment 7. Empty when dynamic_size is 0.
+   *
+   * DEVIATION from stock torch-spyre (stated, not silent): the stock csrc
+   * allocates this region per launch and frees it through flex's completion
+   * callbacks, each compute op holding a refcount. The bridge has no
+   * completion callback, so the region is allocated during PrepareKernel
+   * next to the static one and held for the JobPlan's lifetime instead.
+   * Correct because every Compute step is Dev-role and per-stream FIFO
+   * serializes them — no two launches are ever live in the region at once —
+   * and the region is freed with the plan. Costs dynamic_size bytes held per
+   * plan between launches.
+   */
+  std::optional<rust::Box<spyre_rt::Allocation>> dynamic_allocation;
+
+  /**
    * @brief Dynamic allocation size
    *
-   * Allocated and deallocated per JobPlan execution.
+   * 0 when the job has no dynamic region.
    */
   size_t dynamic_size = 0;
 };

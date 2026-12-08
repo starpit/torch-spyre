@@ -168,6 +168,10 @@ class JobPlanBuilder {
   /// Non-owning views of each program inside job_allocation_'s allocation
   /// (the vendor's job_allocation_[1..] entries).
   std::vector<spyre_rt::DeviceView> program_views_;
+  /// Owning allocation for the job's dynamic region (the vendor's segment-6
+  /// CompilerReserved allocation), moved to JobPlan::dynamic_allocation.
+  /// Empty when dynamic_size_ is 0.
+  std::optional<rust::Box<spyre_rt::Allocation>> dynamic_allocation_;
   /// dynamic allocation size
   size_t dynamic_size_ = 0;
   /// Whether to bind inputs and outputs addresses for compute

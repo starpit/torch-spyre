@@ -963,8 +963,9 @@ PYBIND11_MODULE(_C, m) {
       .def(
           "dynamic_size",
           [](const spyre::JobPlan& plan) { return plan.dynamic_size; },
-          "Get the size of the job's dynamic allocation, which is allocated "
-          "and freed per execution (0 if the job has no dynamic region)")
+          "Get the size of the job's dynamic (CompilerReserved segment-6) "
+          "allocation, held for the plan's lifetime (0 if the job has no "
+          "dynamic region)")
       .def(
           "get_step_type",
           [](const spyre::JobPlan& plan, size_t idx) {

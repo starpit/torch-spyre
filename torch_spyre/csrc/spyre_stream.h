@@ -68,7 +68,8 @@ class SpyreStream {
                spyre_rt::ByteSize dst_capacity,
                spyre_rt::PipelineBarrier barrier) const;
   void launchComputeStep(
-      spyre_rt::DeviceView program, spyre_rt::BootstrapOffset bootstrap,
+      spyre_rt::DeviceView program, spyre_rt::DeviceView dynamic,
+      spyre_rt::BootstrapOffset bootstrap,
       rust::Slice<const spyre_rt::DeviceView> tensors, rust::Str name,
       spyre_rt::PipelineBarrier barrier) const;
   void uploadCorrectionsStep(spyre_rt::CorrectionsHandle corrections,

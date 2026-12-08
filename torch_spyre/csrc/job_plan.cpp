@@ -131,12 +131,13 @@ void JobPlanStepCompute::construct(LaunchContext& ctx,
       tensor_views.push_back(*get_composite_address(tensor));
     }
   }
-  // The job's dynamic region, when it has one, binds to the compute step
-  // here once the bridge carries it (LaunchContext::dynamic_alloc's comment).
-  // Every Compute step is Dev-role and per-stream FIFO serializes them, so
-  // no two are ever live in the region at once.
+  // The job's dynamic region view rides the launch: an empty view (no
+  // region) leaves segment 6 unmapped. Every Compute step is Dev-role and
+  // per-stream FIFO serializes them, so no two are ever live in the region
+  // at once.
   stream.launchComputeStep(
-      program_address_, spyre_rt::BootstrapOffset{bootstrap_offset_},
+      program_address_, ctx.dynamic_view,
+      spyre_rt::BootstrapOffset{bootstrap_offset_},
       rust::Slice<const spyre_rt::DeviceView>(tensor_views.data(),
                                               tensor_views.size()),
       rust::Str(name_), step_barrier(pipeline_barrier_));
@@ -318,9 +319,13 @@ std::ostream& operator<<(std::ostream& os, const JobPlan& plan) {
        << std::string(view_to_string(plan.program_views[i])) << "\n";
   }
 
-  // The dynamic region has no CompositeAddress to print here: it is allocated
-  // per launch in SpyreStream::launch(), so only its size is known at this
-  // point.
+  // The dynamic region is allocated with the plan (PrepareKernel's
+  // executeAllocate), so its view is printable here next to its size.
+  if (plan.dynamic_allocation.has_value()) {
+    os << "Dynamic region: "
+       << std::string(view_to_string((*plan.dynamic_allocation)->view()))
+       << "\n";
+  }
   os << "Dynamic size: " << plan.dynamic_size << " bytes\n";
 
   // Expected input shapes

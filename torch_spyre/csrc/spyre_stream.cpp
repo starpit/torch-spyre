@@ -478,13 +478,14 @@ void SpyreStream::copyD2H(spyre_rt::DeviceView src, uint8_t* dst,
 }
 
 void SpyreStream::launchComputeStep(
-    spyre_rt::DeviceView program, spyre_rt::BootstrapOffset bootstrap,
+    spyre_rt::DeviceView program, spyre_rt::DeviceView dynamic,
+    spyre_rt::BootstrapOffset bootstrap,
     rust::Slice<const spyre_rt::DeviceView> tensors, rust::Str name,
     spyre_rt::PipelineBarrier barrier) const {
   RECORD_FUNCTION("launch::Compute", {});
   spyre_rt::vendor([&](spyre_rt::Thrown& t) {
-    resolveRuntimeHandle()->launch_compute(t, program, bootstrap, tensors,
-                                           name, barrier);
+    resolveRuntimeHandle()->launch_compute(t, program, dynamic, bootstrap,
+                                           tensors, name, barrier);
   });
 }
 
@@ -553,14 +554,16 @@ void SpyreStream::launch(const JobPlan& plan,
   // symbolic_args is moved in so JobPlanStepHostCompute::construct can
   // consume it without an extra copy.
   LaunchContext ctx{args, std::move(symbolic_args)};
+  ctx.dynamic_view = plan.dynamic_allocation.has_value()
+                         ? (*plan.dynamic_allocation)->view()
+                         : spyre_rt::DeviceView{};
   const size_t max_corrections =
       s_dev.resolveRuntimeHandle()->max_program_corrections();
 
-  // The job's dynamic region: the spyre_rt build refuses a plan that declares
-  // one at plan build (see PrepareKernel's executeAllocate), so it is never
-  // allocated here. When the bridge carries MemoryType::CompilerReserved and
-  // the compute launch's dynamic binding, this becomes the plan-lifetime
-  // allocation LaunchContext::dynamic_alloc's comment describes.
+  // The job's dynamic region view: the plan owns the CompilerReserved
+  // allocation (allocated next to the static one in PrepareKernel), so a
+  // launch only seeds the context's view of it. An empty view (no region)
+  // leaves segment 6 unmapped on every compute.
 
   // Split Prep-role steps onto S_prep only when the hazard tracker is on;
   // the runtime then inserts the cross-stream edges. Off = every step on
