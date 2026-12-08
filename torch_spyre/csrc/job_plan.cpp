@@ -246,7 +246,6 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
     if (!ctx.symbolic_args.empty()) {
       // Case 3a: typed symbolic args — delegate to resolveSymbolicArgs.
       args = resolveSymbolicArgs(ctx.inputs_outputs, ctx.symbolic_args);
-      symbolic = true;
     } else {
       // Case 3b: legacy: one Address arg per context tensor in order.
       for (const auto& tensor : ctx.inputs_outputs) {
