@@ -329,35 +329,20 @@ void SpyreStream::copyAsync(const at::Tensor& src, const at::Tensor& dst,
             ? nullptr
             : &dci;
 
-    // Without a DCI, flex reads a pageable H2D source on the scheduler thread
-    // after this returns. A non-blocking caller may reuse the source right
-    // away, so copy it into a pinned buffer now; the pinned DMA then skips
-    // flex's own shadow-buffer copy. The identity checks above guarantee a
-    // dense source starting at the storage base and spanning dev_total_size.
+    // Without a DCI, the runtime reads a pageable H2D source on the scheduler
+    // thread after this returns (the raw-DMA keep-alive holds the storage, but
+    // a non-blocking caller may REUSE the source). The vendor stages the
+    // source into a pinned buffer here (SpyrePinnedAllocator, flex-only) and,
+    // when no pinned buffer can be had, falls back to forcing the conversion
+    // path, which stages the source on the caller's thread before returning
+    // (prepareDmaTransfer). The pinned allocator is not ported to spyre_rt
+    // (TORCH_SPYRE_FLEX is never defined), so the fallback is the whole path.
+    // The identity checks above guarantee a dense source starting at the
+    // storage base and spanning dev_total_size, so the identity DCI stages it
+    // byte-for-byte.
     if (host2device && dci_arg == nullptr && stage_pageable_h2d &&
         dev_total_size > 0) {
-      auto* pinned =
-          static_cast<SpyrePinnedAllocator*>(GetSpyrePinnedAllocator());
-      if (!pinned->isPinnedPtr(cpu_ptr)) {
-        c10::DataPtr staged;
-        try {
-          staged = pinned->allocate(dev_total_size);
-        }
-        catch (const std::exception& error) {
-          TORCH_WARN_ONCE("Spyre non-blocking H2D: no pinned staging buffer (",
-                          error.what(),
-                          "); converting on the calling thread instead.");
-        }
-        if (staged) {
-          std::memcpy(staged.get(), cpu_ptr, dev_total_size);
-          // copyAsyncImpl's pinned branch holds the buffer until completion.
-          copyAsyncImpl(staged.get(), dev_total_size, allocation, nullptr,
-                        host2device);
-          return;
-        }
-        // The conversion path stages the source before returning.
-        dci_arg = &dci;
-      }
+      dci_arg = &dci;
     }
 
     // The narrowed-range path is a conversion-path optimization: it rebases

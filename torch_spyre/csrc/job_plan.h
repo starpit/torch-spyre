@@ -600,14 +600,24 @@ class JobPlanStepHostCompute final : public JobPlanStep {
    * @param input_buffer Pinned host buffer used as input (Case 1); nullptr for
    *            Cases 2 and 3.
    * @param ishape used to discriminate case 2 (fake symbols)
+   * @param address_table_bytes Size of the address table that leads the
+   *            correction blob (the Hcm's second senconst), 0 when unknown.
+   * @param reads_input Per host-compute input slot, whether this step's
+   *            symbol definitions read it. Empty when the metadata did not
+   *            say. Together with address_table_bytes it lets the launch cut
+   *            a symbolic loop's upload to the iterations that run.
    */
   JobPlanStepHostCompute(std::unique_ptr<Hcm> hcm, size_t correction_size,
                          spyre_rt::DeviceView device_address,
-                         const void* input_buffer, std::vector<int64_t> ishape)
+                         const void* input_buffer, std::vector<int64_t> ishape,
+                         size_t address_table_bytes = 0,
+                         std::vector<bool> reads_input = {})
       : correction_size_(correction_size),
         device_address_(device_address),
         input_buffer_(input_buffer),
         ishape_(std::move(ishape)),
+        address_table_bytes_(address_table_bytes),
+        reads_input_(std::move(reads_input)),
         // Create the host compute handle at construction time.
         // This will internally create the fast_plan for deeptools. (In the
         // member-init list: rust::Box is move-constructible but not
@@ -615,6 +625,19 @@ class JobPlanStepHostCompute final : public JobPlanStep {
         handle_(spyre_rt::vendor([&](spyre_rt::Thrown& t) {
           return spyre_rt::create_host_compute_handle(t, std::move(hcm));
         })) {
+    // The launch-independent part of the loop-prefix gate: a known,
+    // stick-aligned table, definitions read off the metadata, and a blob with
+    // copies behind the table, in a correction of at most
+    // kMaxPrefixCorrectionBytes. The slot and the maximum come with the
+    // launch. (The vendor gate's one-chunk destination condition is a type
+    // fact here: a spyre_rt::DeviceView is one region, offset and size.)
+    if (address_table_bytes_ != 0 && !reads_input_.empty() &&
+        correction_size_ > address_table_bytes_ &&
+        correction_size_ <= kMaxPrefixCorrectionBytes &&
+        address_table_bytes_ % kStickBytes == 0) {
+      prefix_candidate_ = true;
+      copies_bytes_ = correction_size_ - address_table_bytes_;
+    }
     // Inherits pipeline_barrier_ = true from the base. HostCompute keeps strict
     // per-stream FIFO like every other op; overlap with device compute comes
     // from placing HostCompute on the prep stream (S_prep), NOT from relaxing
@@ -641,13 +664,54 @@ class JobPlanStepHostCompute final : public JobPlanStep {
       const std::vector<SymbolicArg>& symbolic_args);
 
  private:
+  /**
+   * @brief The bytes of this correction the device reads at this launch.
+   *
+   * A loop over a declared dimension carries, in its own correction step, the
+   * address table followed by one copy of the body's flits per candidate
+   * iteration, max_value / granularity copies (each copy holding every trip
+   * of the loops nested inside it). The device reads copy k at iteration k,
+   * so a launch running n iterations needs the table and the first n copies
+   * only. Returns true when this step is such a loop correction (the compiler
+   * marked the dimension's loops as enclosed by no other loop, its
+   * definitions read the loop dimension input, and its blob divides into
+   * stick-aligned copies) and sets *bytes to that prefix. Returns false,
+   * leaving *bytes alone, for every other correction.
+   */
+  bool loopCorrectionPrefix(const LaunchContext& ctx, size_t* bytes) const;
+
   size_t correction_size_;  ///< byte count of the correction blob
   spyre_rt::DeviceView device_address_;  ///< device destination for H2D
   const void* input_buffer_;  // Non-owning pointer (JobPlan owns the buffer)
   std::vector<int64_t> ishape_;
+  size_t address_table_bytes_ = 0;  ///< the table leading the blob, 0 unknown
+  std::vector<bool> reads_input_;   ///< input slots the definitions read
+  bool prefix_candidate_ = false;   ///< the launch-independent gate passed
+  size_t copies_bytes_ = 0;         ///< the blob behind the table
+  /// Device sticks, and so the pinned DMA sizes, are 128-byte aligned.
+  static constexpr size_t kStickBytes = 128;
+  /// Above this size a partial upload of the correction region was measured
+  /// slower than the whole one from a few dozen iterations up (the serving
+  /// decode kernel, declared at 512 and 1024 pages, DeepTools master.515), and
+  /// at or below it faster at every count (declared at 256 pages, 852 KB).
+  /// TODO(#3629): goes with the cut once the correction arena lands.
+  static constexpr size_t kMaxPrefixCorrectionBytes = size_t{1} << 20;
   rust::Box<spyre_rt::HostComputeHandle>
       handle_;  ///< handle to the host compute operation
 };
+
+/**
+ * @brief Process-lifetime counters of the correction uploads made by
+ * JobPlanStepHostCompute, for tests and tuning.
+ */
+struct CorrectionUploadStats {
+  uint64_t launches = 0;    ///< host-compute steps constructed
+  uint64_t prefixed = 0;    ///< uploads cut to the current trip count
+  uint64_t bytes_full = 0;  ///< bytes the correction regions hold
+  uint64_t bytes_sent = 0;  ///< bytes uploaded
+};
+
+CorrectionUploadStats correction_upload_stats();
 
 /**
 /**

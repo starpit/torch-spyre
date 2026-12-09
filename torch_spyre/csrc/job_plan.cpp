@@ -51,7 +51,29 @@ std::string view_to_string(const spyre_rt::DeviceView& view) {
      << " size=" << view.size.raw << " domain=" << view.domain.raw << "}";
   return os.str();
 }
+
+struct CorrectionUploadCounters {
+  std::atomic<uint64_t> launches{0};
+  std::atomic<uint64_t> prefixed{0};
+  std::atomic<uint64_t> bytes_full{0};
+  std::atomic<uint64_t> bytes_sent{0};
+};
+
+CorrectionUploadCounters& correction_upload_counters() {
+  static CorrectionUploadCounters counters;
+  return counters;
+}
 }  // namespace
+
+CorrectionUploadStats correction_upload_stats() {
+  const CorrectionUploadCounters& counters = correction_upload_counters();
+  CorrectionUploadStats stats;
+  stats.launches = counters.launches.load();
+  stats.prefixed = counters.prefixed.load();
+  stats.bytes_full = counters.bytes_full.load();
+  stats.bytes_sent = counters.bytes_sent.load();
+  return stats;
+}
 
 void JobPlanStepH2D::construct(LaunchContext&,
                                const SpyreStream& stream) const {
@@ -235,10 +257,98 @@ std::vector<spyre_rt::HostComputeArg> JobPlanStepHostCompute::resolveSymbolicArg
 }
 
 
+bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
+                                                  size_t* bytes) const {
+  // TODO(#3629): move the correction upload to the per-stream correction
+  // arena once it lands, re-measure this cut there, and most likely drop it.
+  if (!prefix_candidate_) {
+    return false;
+  }
+  // The loop dimension's slot and maximum live on the SymbolicArg, which
+  // arrives with the launch, so this lookup is the part of the gate that stays
+  // on the launch path. Exactly one loop dimension argument. Loops nested over
+  // that one dimension share it, and their copies are laid out per outer
+  // iteration, so the first n copies hold every inner copy those iterations
+  // run. Two different dimensions multiply the slots in an order this step
+  // does not know, so they stay whole.
+  //
+  // A loop the backend keeps around the dimension's loops would put its own
+  // trips outermost in this correction, and the first n copies would then be
+  // the wrong ones. The metadata does not carry the loop levels, and which
+  // loops the backend keeps is its own choice, so the compiler marks the
+  // argument only when no loop at all encloses the dimension's loops
+  // (outermost_loop), and an argument without the mark stays whole.
+  int dimensions = 0;
+  size_t slot = 0;
+  int64_t count = 0;
+  int64_t max_count = 0;
+  for (size_t i = 0; i < ctx.symbolic_args.size(); ++i) {
+    const SymbolicArg& arg = ctx.symbolic_args[i];
+    if (arg.kind != SymbolicArgKind::kDimension) {
+      continue;
+    }
+    ++dimensions;
+    slot = i;
+    if (!arg.outermost_loop) {
+      return false;
+    }
+    if (arg.granularity <= 0 || arg.max_value <= 0 || arg.tensor_id < 0 ||
+        static_cast<size_t>(arg.tensor_id) >= ctx.inputs_outputs.size()) {
+      return false;
+    }
+    const at::Tensor& tensor = ctx.inputs_outputs[arg.tensor_id];
+    if (arg.dim_index < 0 || arg.dim_index >= tensor.dim()) {
+      return false;
+    }
+    // The trip count the device derives, MIN(DIV_CEIL(dim, G), N).
+    // resolveSymbolicArgs has refused a size off the granularity for this
+    // launch, so this equals dim / G. Using the device's own formula keeps the
+    // two from drifting: an upload that rounded down while the device rounded
+    // up would leave the last trip reading a copy this launch did not send.
+    max_count = arg.max_value / arg.granularity;
+    count = std::min(
+        (tensor.size(arg.dim_index) + arg.granularity - 1) / arg.granularity,
+        max_count);
+  }
+  if (dimensions != 1 || count <= 0 || max_count <= 0) {
+    return false;
+  }
+  // This check carries the gate. The loop's own correction is the step whose
+  // definitions read the loop dimension input, because the trip count
+  // MIN(DIV_CEIL(dim, G), N) is derived from it, and a kernel's other
+  // correction steps never read it. The layout checks below cannot stand
+  // alone: at a maximum of 32 any blob whose body is a multiple of 4 KiB
+  // divides into stick-aligned copies, a static correction included.
+  if (slot >= reads_input_.size() || !reads_input_[slot]) {
+    return false;
+  }
+  // One stick-aligned copy per candidate iteration behind the table, whose
+  // own alignment was checked at construction. Any other layout stays whole.
+  //
+  // The bytes past copy n stay as an earlier launch left them, or as the
+  // region was before the kernel's first launch. The device reads a fixed
+  // window from each copy's start, and the entries past a copy's own flits go
+  // to dummy addresses by construction, so those bytes never reach the
+  // program. That is backend-internal: an explicit marker on the Hcm (slot
+  // count and bytes per slot) would replace this inference. The backend-side
+  // follow-up on this correction's launch cost is DeepTools issue 5016.
+  const size_t copies = static_cast<size_t>(max_count);
+  if (copies_bytes_ % copies != 0) {
+    return false;
+  }
+  const size_t stride = copies_bytes_ / copies;
+  if (stride == 0 || stride % kStickBytes != 0) {
+    return false;
+  }
+  *bytes = address_table_bytes_ + static_cast<size_t>(count) * stride;
+  return true;
+}
+
 void JobPlanStepHostCompute::construct(LaunchContext& ctx,
                                        const SpyreStream& stream) const {
   auto& args = ctx.host_compute_args;
   args.clear();
+  bool symbolic = false;
 
   // Cases 1 and 2 need no address args, input_buffer_ and ishape_ carry
   // the distinction into the host-compute call directly.
@@ -246,6 +356,7 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
     if (!ctx.symbolic_args.empty()) {
       // Case 3a: typed symbolic args — delegate to resolveSymbolicArgs.
       args = resolveSymbolicArgs(ctx.inputs_outputs, ctx.symbolic_args);
+      symbolic = true;
     } else {
       // Case 3b: legacy: one Address arg per context tensor in order.
       for (const auto& tensor : ctx.inputs_outputs) {
@@ -275,6 +386,40 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
                                                                   corrections);
                   }).raw,
                   device_address_.size.raw);
+
+  // A symbolic loop's correction holds one slot per candidate iteration and
+  // the device reads slot k at iteration k only, so the upload stops after the
+  // slots this launch runs. The host compute above still fills every slot.
+  CorrectionUploadCounters& counters = correction_upload_counters();
+  counters.launches++;
+  counters.bytes_full += device_address_.size.raw;
+  size_t upload_bytes = device_address_.size.raw;
+  bool cut = symbolic && loopCorrectionPrefix(ctx, &upload_bytes) &&
+             upload_bytes < device_address_.size.raw;
+  if (cut) {
+    // The vendor stages the prefix through the pinned allocator
+    // (uploadPrefix); here the corrections already ride the runtime's pooled
+    // pinned staging lease, so the cut is the destination alone: a
+    // prefix-sized view of the one-chunk correction region. The upload step
+    // sizes its DMA from the view it is given, so the transfer is the prefix.
+    TORCH_CHECK(upload_bytes <= device_address_.size.raw,
+                "correction prefix of ", upload_bytes,
+                " bytes exceeds the device region (",
+                device_address_.size.raw, " bytes)");
+    const spyre_rt::DeviceView prefix{
+        device_address_.region, device_address_.offset,
+        spyre_rt::ByteSize{upload_bytes}, device_address_.domain};
+    counters.bytes_sent += upload_bytes;
+    counters.prefixed++;
+    SPYRE_RUNTIME_DEBUG() << "correction upload prefix " << upload_bytes
+                          << " of " << device_address_.size.raw << " bytes";
+    stream.uploadCorrectionsStep(corrections, prefix,
+                                 step_barrier(pipeline_barrier_));
+    return;
+  }
+  counters.bytes_sent += upload_bytes;
+  SPYRE_RUNTIME_DEBUG() << "correction upload whole " << upload_bytes
+                        << " bytes";
 
 #ifdef TORCH_SPYRE_FLEX
   // VF-only compound correction submission: PF's maxProgramCorrections() is 0
