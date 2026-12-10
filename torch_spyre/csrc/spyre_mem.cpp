@@ -2859,7 +2859,7 @@ const at::Tensor& spyre_resize_(
     auto* new_ctx = static_cast<SharedOwnerCtx*>(data_ptr.get_context());
     new_ctx->sharding->global_shape = size_int.vec();
     new_ctx->sharding->dtype = dtype;
-    const size_t total_bytes = new_ctx->composite_addr.total_size();
+    const size_t total_bytes = new_ctx->total_size();
     auto storage_impl = c10::make_intrusive<SpyreStorageImpl>(
         c10::StorageImpl::use_byte_size_t(), static_cast<int64_t>(total_bytes),
         std::move(data_ptr), &SpyreAllocator::instance());
