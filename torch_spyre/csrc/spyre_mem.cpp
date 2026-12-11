@@ -2703,9 +2703,13 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
   stream.copyAsync(*copy_from, *copy_to, /*stage_pageable_h2d=*/non_blocking);
   // The staging path reads cpu_alloc on the host below, so it must wait for
   // the DMA even when non_blocking.
-  if (!non_blocking || !non_overlapping_and_dense) {
-    stream.synchronize();
-  }
+  //
+  // The senlib-rs runtime completes every DMA through the interrupt path:
+  // an unsynchronized copyAsync leaves one completion interrupt per copy,
+  // and on decode — one copy per token — those wakeups cost more than the
+  // overlap saves (measured +2-6 ms/token at 100-token decode vs the
+  // synchronous completion). Complete synchronously on this runtime.
+  stream.synchronize();
 
   if (!non_overlapping_and_dense) {
     at::Tensor cpu_view = cpu_alloc.as_strided(self.sizes(), self.strides(),
