@@ -24,13 +24,16 @@ if not hasattr(torch.ops._c10d_functional, "reduce"):
         return torch.empty_like(self)
 
 
-# The spyre::* distributed operators are only compiled into the C++ extension
-# when torch-spyre is built with USE_SPYRE_CCL=1 (see setup.py: spyre_distributed.cpp
-# is added to the sources only when use_spyre_ccl is true). Registering a fake
-# kernel for an operator that was not compiled in raises "operator spyre::... does
-# not exist", which would break `import torch` on any USE_SPYRE_CCL=0 build. Only
-# register the fakes when the real operators are actually present.
-if torch._C._dispatch_has_kernel("spyre::broadcast_run"):
+# The spyre::* distributed operators are compiled into the C++ extension by
+# build: the spyre-comms build (USE_SPYRE_CCL=1) registers them all from
+# spyre_distributed.cpp; the spyre_rt build (USE_SPYRE_CCL=0) registers the
+# subset distributed_rt/spyre_rt_ccl.cpp implements. Registering a fake
+# kernel for an operator that was not compiled in raises "operator spyre::...
+# does not exist", which would break `import torch`. Each fake therefore
+# registers on its own operator's presence — no build registers another
+# build's set.
+
+if torch._C._dispatch_has_kernel("spyre::broadcast_async"):
 
     @torch.library.register_fake("spyre::broadcast_async")
     def _(
@@ -42,39 +45,51 @@ if torch._C._dispatch_has_kernel("spyre::broadcast_run"):
         """
         return torch.empty_strided(x.shape, x.stride(), dtype=x.dtype, device=x.device)
 
+if torch._C._dispatch_has_kernel("spyre::all_reduce_async"):
+
     @torch.library.register_fake("spyre::all_reduce_async")
     def _(
         x: torch.Tensor, reduce_op: str = "sum", group_name: str = "default"
     ) -> torch.Tensor:
         """In-place op — returns the same tensor (mutated on device)."""
 
+if torch._C._dispatch_has_kernel("spyre::wait_work"):
+
     @torch.library.register_fake("spyre::wait_work")
     def _(x: torch.Tensor) -> torch.Tensor:
         """Fake implementation — pass through the tensor."""
         return x
 
-    # Plan ops use CompositeImplicitAutograd (registered in C++ via combined
-    # m.def+impl), so they need no separate fake kernel here.
+# Plan ops use CompositeImplicitAutograd (registered in C++ via combined
+# m.def+impl), so they need no separate fake kernel here.
 
-    # ------------------------------------------------------------------
-    # Runtime run ops — what the collective kernels in ir.py emit. The
-    # *_async fakes above and below are legacy: nothing lowers to those ops
-    # any more; drop them together with their C++ schemas.
-    # ------------------------------------------------------------------
+# ------------------------------------------------------------------
+# Runtime run ops — what the collective kernels in ir.py emit. The
+# *_async fakes above are legacy: nothing lowers to those ops any more;
+# drop them together with their C++ schemas.
+# ------------------------------------------------------------------
+
+if torch._C._dispatch_has_kernel("spyre::broadcast_run"):
 
     @torch.library.register_fake("spyre::broadcast_run")
     def _(x: torch.Tensor, plan_handle: int, src_rank: int) -> torch.Tensor:
         return torch.empty_strided(x.shape, x.stride(), dtype=x.dtype, device=x.device)
 
+if torch._C._dispatch_has_kernel("spyre::allreduce_run"):
+
     @torch.library.register_fake("spyre::allreduce_run")
     def _(x: torch.Tensor, plan_handle: int) -> torch.Tensor:
         return x
+
+if torch._C._dispatch_has_kernel("spyre::allgather_run"):
 
     @torch.library.register_fake("spyre::allgather_run")
     def _(x: torch.Tensor, plan_handle: int, group_size: int) -> torch.Tensor:
         output_size = list(x.shape)
         output_size[0] *= group_size
         return torch.empty(output_size, dtype=x.dtype, device=x.device)
+
+if torch._C._dispatch_has_kernel("spyre::alltoall_run"):
 
     @torch.library.register_fake("spyre::alltoall_run")
     def _(x: torch.Tensor, plan_handle: int, output_dim0: int) -> torch.Tensor:
@@ -86,10 +101,14 @@ if torch._C._dispatch_has_kernel("spyre::broadcast_run"):
         output_size[0] = output_dim0
         return torch.empty(output_size, dtype=x.dtype, device=x.device)
 
+if torch._C._dispatch_has_kernel("spyre::reducescatter_run"):
+
     @torch.library.register_fake("spyre::reducescatter_run")
     def _(x: torch.Tensor, plan_handle: int, group_size: int) -> torch.Tensor:
         # x is the staged (A, group_size, B) buffer; see _reduce_scatter.
         return torch.empty((x.shape[0], x.shape[2]), dtype=x.dtype, device=x.device)
+
+if torch._C._dispatch_has_kernel("spyre::all_gather_async"):
 
     @torch.library.register_fake("spyre::all_gather_async")
     def _(
