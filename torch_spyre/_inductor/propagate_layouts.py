@@ -92,8 +92,6 @@ from .ir import (
     SpyreConstantFallback,
     SpyreEmptyFallback,
     SpyreArangeFallback,
-    TpOwnKernel,
-    TpPartKernel,
 )
 from .loop_node import remove_op
 from .pass_utils import (
@@ -4235,14 +4233,11 @@ def propagate_spyre_tensor_layouts(
             # their output buffer.
             if isinstance(op.layout, NoneLayout):
                 pass
-            elif isinstance(op, (BroadcastKernel, TpOwnKernel, TpPartKernel)) or (
+            elif isinstance(op, BroadcastKernel) or (
                 isinstance(op, AllToAllKernel)
                 and list(op.get_size()) == list(op.inputs[0].get_size())
             ):
-                # Same shape as the input; the run op allocates it alike
-                # (broadcast_run, the even all_to_all run, tp_part_run, which
-                # lays the window's slot out as the input, and tp_own_run,
-                # which is the input's own storage).
+                # Same shape as the input; the run op allocates it alike.
                 input_buf = V.graph.get_buffer(op.inputs[0].get_name())
                 op.layouts = list(input_buf.layouts)
                 op.restick_cost_fn = AnyInNode.from_args()

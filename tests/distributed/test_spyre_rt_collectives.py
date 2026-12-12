@@ -16,27 +16,25 @@
 
 The eager backend (all_reduce: spyre-comms' AllReduce_PairwisePow2, log2(world)
 rounds, each swapping the running sum with rank ^ 2^round; all_gather) and the
-compiled path's in-graph all-reduce (the same rounds: per round the exchange
-with the partner, the partner's part read from this card's window, the graph's
-own add) are checked against the CPU, against each other, and across ranks:
+compiled path's all-reduce (the opaque allreduce_run: the same rounds, inside
+the run op) are checked against the CPU, against each other, and across ranks:
 
 - eager all_reduce and all_gather, exact against the CPU on data whose sums
   are exact in fp16 (so in any order);
 - every rank holds the same bits after an all_reduce of random data;
-- the compiled all-reduce, bit for bit the same as the compiled path with the
-  graph's own sum switched off (allreduce_run: the eager rounds), on a plain
-  input and on a matmul's output (whose device layout is the graph's own);
-- the compiled code exchanges and reads once per round, log2(world) rounds,
-  and calls no allreduce_run.
+- the compiled all-reduce, bit for bit the same as the eager all_reduce of the
+  same input, on a plain input and on a matmul's output (whose device layout
+  is the graph's own);
+- the compiled code calls allreduce_run once and no in-graph collective op.
 
-Skipped unless the build registers spyre::tp_part_run (the spyre_rt build).
+Skipped unless the build is the spyre_rt one (it registers no alltoall_run;
+the spyre-comms build registers every collective op).
 
 Usage:
     torchrun --nproc-per-node 2 -m pytest tests/distributed/test_spyre_rt_collectives.py
 """
 
 import os
-import re
 
 import pytest
 import torch
@@ -51,7 +49,6 @@ from torch.testing._internal.common_utils import (
 )
 
 import torch_spyre  # noqa: F401
-import torch_spyre._inductor.lowering as spyre_lowering
 from torch_spyre._inductor.passes import (
     CustomPostPasses,
     torch_spyre_source_key,
@@ -65,7 +62,7 @@ if "RANK" not in os.environ or "WORLD_SIZE" not in os.environ:
     )
 if int(os.environ["WORLD_SIZE"]) < 2:
     pytest.skip("need at least 2 ranks", allow_module_level=True)
-if not torch._C._dispatch_has_kernel("spyre::tp_part_run"):
+if torch._C._dispatch_has_kernel("spyre::alltoall_run"):
     pytest.skip("not the spyre_rt build", allow_module_level=True)
 
 DEVICE = torch.device("spyre")
@@ -89,21 +86,9 @@ def _all_reduce(y: torch.Tensor) -> torch.Tensor:
     return torch.ops._c10d_functional.wait_tensor(y)
 
 
-def _compiled(fn, in_graph: bool):
-    """fn compiled with the graph's own sum on or off. Lowering runs at the
-    first call, so every call is made under the setting."""
-    compiled = torch.compile(fn, dynamic=False)
-
-    def call(*args):
-        real = spyre_lowering._in_graph_all_reduce_world
-        if not in_graph:
-            spyre_lowering._in_graph_all_reduce_world = lambda *a: None
-        try:
-            return compiled(*args)
-        finally:
-            spyre_lowering._in_graph_all_reduce_world = real
-
-    return call
+def _compiled(fn):
+    """fn compiled; the collective lowers to the opaque allreduce_run."""
+    return torch.compile(fn, dynamic=False)
 
 
 @instantiate_parametrized_tests
@@ -165,44 +150,41 @@ class TestSpyreRtCollectives(TestCase):
         self._assert_ranks_agree(dev)
 
     @parametrize("rows", [1, 8, 129])
-    def test_compiled_all_reduce_matches_allreduce_run(self, rows):
-        def in_graph(x):
+    def test_compiled_all_reduce_matches_eager(self, rows):
+        def fn(x):
             return _all_reduce(x * 1.0)
 
-        def through_run(x):
-            return _all_reduce(x * 1.0)
-
-        f_in, f_run = _compiled(in_graph, True), _compiled(through_run, False)
+        f = _compiled(fn)
         for seed in range(3):
             exact = _exact(self.rank, (rows, 4096), seed)
             want = _exact(0, (rows, 4096), seed)
             for r in range(1, self.world):
                 want = want + _exact(r, (rows, 4096), seed)
-            self.assertEqual(f_in(exact.to(DEVICE)).cpu(), want, atol=0, rtol=0)
+            self.assertEqual(f(exact.to(DEVICE)).cpu(), want, atol=0, rtol=0)
             g = torch.Generator().manual_seed(7919 * seed + 31 * self.rank + rows)
             x = (torch.randn(rows, 4096, generator=g) * 4).to(torch.float16)
-            got = f_in(x.to(DEVICE))
-            self.assertTrue(torch.equal(_bits(got), _bits(f_run(x.to(DEVICE)))))
+            got = f(x.to(DEVICE))
+            eager = x.to(DEVICE)
+            dist.all_reduce(eager)
+            self.assertTrue(torch.equal(_bits(got), _bits(eager)))
             self._assert_ranks_agree(got)
 
     @parametrize("rows", [1, 4, 8, 129])
-    def test_compiled_all_reduce_of_a_matmul_matches_allreduce_run(self, rows):
+    def test_compiled_all_reduce_of_a_matmul_matches_eager(self, rows):
         k = 4096 // self.world
 
-        def in_graph(x, w):
+        def fn(x, w):
             return _all_reduce(x @ w)
 
-        def through_run(x, w):
-            return _all_reduce(x @ w)
-
-        f_in, f_run = _compiled(in_graph, True), _compiled(through_run, False)
+        f = _compiled(fn)
         for seed in range(3):
             g = torch.Generator().manual_seed(11 * seed + 13 * self.rank + rows)
             x = (torch.randn(rows, k, generator=g) / 4).to(torch.float16)
             w = (torch.randn(k, 4096, generator=g) / 16).to(torch.float16)
-            got = f_in(x.to(DEVICE), w.to(DEVICE))
-            want = f_run(x.to(DEVICE), w.to(DEVICE))
-            self.assertTrue(torch.equal(_bits(got), _bits(want)))
+            got = f(x.to(DEVICE), w.to(DEVICE))
+            eager = (x @ w).to(DEVICE)
+            dist.all_reduce(eager)
+            self.assertTrue(torch.equal(_bits(got), _bits(eager)))
 
     def test_compile_key_carries_torch_spyre_sources(self):
         """A compiled graph is generated by torch_spyre's lowering and calls its
@@ -214,25 +196,16 @@ class TestSpyreRtCollectives(TestCase):
         self.assertTrue(any(n.startswith("_C") and n.endswith(".so") for n in names))
         self.assertIn(torch_spyre_source_key(), CustomPostPasses().uuid())
 
-    def test_compiled_code_exchanges_and_reads_once_per_round(self):
+    def test_compiled_code_calls_the_run_op_once(self):
         def fn(x):
             return _all_reduce(x * 1.0)
 
         x = torch.ones(8, 4096, dtype=torch.float16, device=DEVICE)
         _, sources = run_and_get_code(torch.compile(fn, dynamic=False), x)
         code = "\n".join(sources)
-        rounds = self.world.bit_length() - 1
-        self.assertEqual(code.count("torch.ops.spyre.tp_exchange_run("), rounds)
-        self.assertEqual(code.count("torch.ops.spyre.tp_part_run("), rounds)
-        self.assertEqual(code.count("torch.ops.spyre.tp_own_run("), rounds)
-        for round_ in range(rounds):
-            for op in ("tp_exchange_run", "tp_part_run"):
-                self.assertEqual(
-                    len(re.findall(rf"{op}\(\w+, \w+, {round_}\)", code)),
-                    1,
-                    f"{op} of round {round_}:\n{code}",
-                )
-        self.assertNotIn("torch.ops.spyre.allreduce_run(", code)
+        self.assertEqual(code.count("torch.ops.spyre.allreduce_run("), 1)
+        for op in ("tp_exchange_run", "tp_part_run", "tp_own_run"):
+            self.assertNotIn(f"torch.ops.spyre.{op}(", code)
 
 
 if __name__ == "__main__":

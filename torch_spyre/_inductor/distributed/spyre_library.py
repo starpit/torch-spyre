@@ -118,25 +118,3 @@ if torch._C._dispatch_has_kernel("spyre::all_gather_async"):
         output_size = list(x.shape)
         output_size[0] *= group_size
         return torch.empty(output_size, dtype=x.dtype, device=x.device)
-
-
-# The spyre_rt build's in-graph all-reduce (csrc/distributed_rt/spyre_rt_ccl.cpp),
-# spyre-comms' AllReduce_PairwisePow2: per round, the exchange with the round's
-# partner, then the partner's part read from the window, which the compiled
-# graph adds itself. Only that build registers them.
-if torch._C._dispatch_has_kernel("spyre::tp_part_run"):
-
-    @torch.library.register_fake("spyre::tp_exchange_run")
-    def _(acc: torch.Tensor, plan_handle: int, round: int) -> None:
-        """In place: acc's message is sent; acc itself is unchanged."""
-
-    @torch.library.register_fake("spyre::tp_part_run")
-    def _(acc: torch.Tensor, plan_handle: int, round: int) -> torch.Tensor:
-        return torch.empty_strided(
-            acc.shape, acc.stride(), dtype=acc.dtype, device=acc.device
-        )
-
-    @torch.library.register_fake("spyre::tp_own_run")
-    def _(acc: torch.Tensor, plan_handle: int) -> torch.Tensor:
-        """A view of acc, as the schema declares (Tensor(a) -> Tensor(a))."""
-        return acc.alias()

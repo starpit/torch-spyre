@@ -68,9 +68,6 @@ from .ir import (
     ReduceScatterKernel,
     SpyreArangeFallback,
     SpyreReduction,
-    TpExchangeKernel,
-    TpOwnKernel,
-    TpPartKernel,
     WaitKernel,
     copy_back_view,
     get_copy_back_producer,
@@ -3947,63 +3944,12 @@ def lower_c10d_reduce_scatter_coalesced(tensors, reduce_op, group_size, group_na
     return [_reduce_scatter(t, reduce_op, group_size, group_name) for t in tensors]
 
 
-def _in_graph_all_reduce_world(reduce_op, group_name):
-    """The world size when the graph sums this all-reduce itself, else None.
-
-    The spyre_rt build (csrc/distributed_rt) registers ``spyre::tp_part_run``.
-    Its all-reduce (sum) over a group of two ranks or more is spyre-comms'
-    AllReduce_PairwisePow2: log2(world) rounds, each an exchange with the
-    round's partner, the partner's part read from this card's window, and the
-    graph's own add, in kernels with the layouts the graph knows, where eager
-    adds write the default layout and need a copy back. The world is a power
-    of two (the link refuses any other).
-    """
-    if reduce_op != "sum" or not torch._C._dispatch_has_kernel("spyre::tp_part_run"):
-        return None
-    from torch.distributed.distributed_c10d import _resolve_process_group
-
-    size = _resolve_process_group(group_name).size()
-    return size if size > 1 else None
-
-
 def _all_reduce_inplace(tensor, reduce_op, group_name):
     mutation_target = tensor if isinstance(tensor.data, ir.BaseView) else None
     tensor = _realize_collective_input(tensor)
-    world = _in_graph_all_reduce_world(reduce_op, group_name)
-    if world is None:
-        AllReduceKernel.create_inplace(
-            _c10d.all_reduce_.default, tensor, reduce_op, group_name
-        )
-    else:
-        # spyre-comms' AllReduce_PairwisePow2 (src/coll/allreduce.cpp): round r
-        # sends the running sum to this rank's partner of the round (rank ^ 2^r,
-        # which tp_exchange_run names, so the graph is every rank's), reads the
-        # partner's, and adds it. The running sum lives in the collective's own
-        # buffer: every round's add writes it back in place, so every round
-        # sends that buffer, whose device layout its producer fixed (a fresh
-        # sum buffer would take whatever layout the planner gives the add, at
-        # fp8 a padded one past the landing slot). The add reads both values
-        # through extern nodes of their own (TpOwnKernel, TpPartKernel), never
-        # the buffer it writes, so a restickify the planner puts on an add's
-        # input (as at fp8) never lands on its mutation target. One add per
-        # buffer: split_multi_ops would split a chain into single-op buffers
-        # itself, and it can only re-derive an op whose inputs have FX nodes,
-        # which the extern outputs do not; each round's exchange and reads sit
-        # between two adds, so every add is its own SuperDSC bundle.
-        def borrowed(kernel, round_):
-            return ir.TensorBox.create(
-                kernel.create_out_of_place(
-                    _c10d.broadcast.default, tensor, round_, group_name
-                )
-            )
-
-        for round_ in range(world.bit_length() - 1):
-            TpExchangeKernel.create_inplace(
-                _c10d.broadcast_.default, tensor, round_, group_name
-            )
-            own = borrowed(TpOwnKernel, round_)
-            partner = borrowed(TpPartKernel, round_)
-            _build_mutation_lowering(lowering.add(own, partner), tensor)
+    AllReduceKernel.create_inplace(
+        _c10d.all_reduce_.default, tensor, reduce_op, group_name
+    )
     if mutation_target is not None:
         # Tag the temporary buffer the kernel mutates; the wait lowering finds
         # it through the waited tensor's alias chain and copies it back.
