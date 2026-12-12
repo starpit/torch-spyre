@@ -132,9 +132,8 @@ void link(c10d::Store& store, int rank, int size) {
     return rt.tp_link(t, static_cast<uint8_t>(rank), pcis,
                       spyre_rt::ByteSize{kSlotBytes});
   });
-  std::vector<uint8_t> words(16);
-  std::memcpy(words.data(), &at.segment, 8);
-  std::memcpy(words.data() + 8, &at.offset_bytes, 8);
+  std::vector<uint8_t> words(8);
+  std::memcpy(words.data(), &at.paddr_bytes, 8);
   store.set(key("window", rank), words);
   // 3. Every peer's window.
   for (int r = 0; r < size; ++r) {
@@ -142,11 +141,10 @@ void link(c10d::Store& store, int rank, int size) {
       continue;
     }
     auto v = store.get(key("window", r));
-    TORCH_CHECK(v.size() == 16, "spyreccl: rank ", r, "'s window is ",
-                v.size(), " bytes, not 16");
+    TORCH_CHECK(v.size() == 8, "spyreccl: rank ", r, "'s window is ",
+                v.size(), " bytes, not 8");
     spyre_rt::WindowWords peer{};
-    std::memcpy(&peer.segment, v.data(), 8);
-    std::memcpy(&peer.offset_bytes, v.data() + 8, 8);
+    std::memcpy(&peer.paddr_bytes, v.data(), 8);
     spyre_rt::vendor([&](spyre_rt::Thrown& t) {
       rt.tp_set_peer_window(t, static_cast<uint8_t>(r), peer);
     });
