@@ -27,7 +27,12 @@
 //    their running sums, and each adds the other's to its own on device. Both
 //    ranks of a pair add the same two values, and addition commutes, so they
 //    hold the same bits after every round, and after the last every rank holds
-//    the same sum. The world is a power of two.
+//    the same sum. The world is a power of two. The per-round add is the
+//    package's own compiled elementwise add, planned once per (element count,
+//    dtype) through the production lowering (torch_spyre.ops.
+//    collective_kernels) and launched from here with no Python per round; it
+//    writes the input in place, so the running sum never leaves the input's
+//    storage and no final copy is needed.
 //  - all-gather: this rank's tensor into every peer's slot for it, the wait
 //    for every peer's, then the parts concatenated in rank order.
 // The eager c10d backend (spyreccl) and the compiled path's plan/run ops
@@ -36,20 +41,25 @@
 // tensor parallelism reaches neither on the device group.
 
 #include <ATen/ATen.h>
+#include <pybind11/gil.h>
 #include <torch/csrc/distributed/c10d/Backend.hpp>
 #include <torch/csrc/distributed/c10d/Store.hpp>
 #include <torch/csrc/distributed/c10d/Work.hpp>
 #include <torch/library.h>
+#include <torch/python.h>
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "../module.h"
+#include "../prepare_kernel.h"
 #include "../spyre_allocator.h"
 #include "../spyre_composite_address.h"
+#include "../spyre_kernel.h"
 #include "../spyre_rt_bridge.h"
 #include "../spyre_storage_impl.h"
 #include "../spyre_stream.h"
@@ -232,25 +242,147 @@ uint8_t exchange(const at::Tensor& t, spyre_rt::DeviceView src) {
   return parity;
 }
 
+// ---- the all-reduce's reduction kernel ------------------------------------
+//
+// Each round adds the partner's message to the input in place: the package's
+// own compiled elementwise add, compiled once per (element count, dtype)
+// through the production lowering (torch_spyre.ops.collective_kernels.
+// compile_collective_add, which runs the plain aten add on dummy tensors and
+// holds the bundle the lowering returns). The plan op only RESERVES the
+// entry: the generated wrapper's module header — where the plan line runs —
+// is executed while the graph is still being compiled, and a nested
+// torch.compile there trips the compiler's own re-entrancy guards. The
+// compile happens at the first RUN, an execution moment with no compile on
+// the stack; after that every round of every all-reduce enqueues a launch
+// with no Python at all.
+
+struct KernelPlanEntry {
+  // The handle the plan op returns: this entry's index, fixed at emplace.
+  int64_t handle;
+  c10::ScalarType dtype;
+  // Storage bytes over the scalar-type width, the planner's element count.
+  int64_t num_elems;
+  // Null until the first run compiles the kernel (see above).
+  std::unique_ptr<JobPlan> plan;
+  std::vector<SymbolicArg> symbolic;
+};
+
+std::mutex kernel_plan_mu;
+// Entries are never removed, and each is behind its own unique_ptr, so a
+// reference stays valid while a later compile appends.
+std::vector<std::unique_ptr<KernelPlanEntry>> kernel_plans;
+
+KernelPlanEntry* find_kernel_plan(c10::ScalarType dtype, int64_t num_elems) {
+  for (const auto& entry : kernel_plans) {
+    if (entry->dtype == dtype && entry->num_elems == num_elems) {
+      return entry.get();
+    }
+  }
+  return nullptr;
+}
+
+// The entry for this reduction kernel, reserved (not compiled) if absent.
+// No GIL and no compile here: safe from any thread, including the wrapper
+// header's plan op.
+KernelPlanEntry& reserve_kernel_plan(c10::ScalarType dtype, int64_t num_elems) {
+  std::lock_guard<std::mutex> lock(kernel_plan_mu);
+  if (KernelPlanEntry* entry = find_kernel_plan(dtype, num_elems)) {
+    return *entry;
+  }
+  kernel_plans.push_back(std::make_unique<KernelPlanEntry>(KernelPlanEntry{
+      static_cast<int64_t>(kernel_plans.size()), dtype, num_elems, nullptr,
+      std::vector<SymbolicArg>{}}));
+  return *kernel_plans.back();
+}
+
+// Compile the entry's kernel if it is not compiled yet. Every access of the
+// entry's plan and symbolic payload goes through the plan mutex, so a launch
+// that observed the plan sees the payload whole. The GIL is taken before
+// that mutex: the compile calls into Python, and a thread that holds the GIL
+// and waits on the mutex (a run op from the generated wrapper) must never
+// face a compile holding the mutex and waiting on the GIL.
+void ensure_kernel_compiled(KernelPlanEntry& entry) {
+  {
+    std::lock_guard<std::mutex> lock(kernel_plan_mu);
+    if (entry.plan != nullptr) {
+      return;
+    }
+  }
+  py::gil_scoped_acquire gil;
+  std::lock_guard<std::mutex> lock(kernel_plan_mu);
+  if (entry.plan != nullptr) {
+    return;
+  }
+  std::string code_dir;
+  std::vector<SymbolicArg> symbolic;
+  std::string failure;
+  try {
+    const py::tuple result =
+        py::module_::import("torch_spyre.ops.collective_kernels")
+            .attr("compile_collective_add")(
+                entry.num_elems, static_cast<int64_t>(entry.dtype));
+    code_dir = result[0].cast<std::string>();
+    for (py::handle item : result[1]) {
+      symbolic.push_back(py::cast<SymbolicArg>(item));
+    }
+  } catch (const py::error_already_set& e) {
+    failure = e.what();
+  } catch (const py::cast_error& e) {
+    failure = e.what();
+  }
+  TORCH_CHECK(failure.empty(),
+              "spyreccl all_reduce: compiling the reduction add for ",
+              entry.num_elems, " elements of dtype ", entry.dtype,
+              " failed: ", failure);
+  auto plan = prepareKernel(code_dir + "/spyreCodeDir");
+  TORCH_CHECK(plan != nullptr,
+              "spyreccl all_reduce: preparing the reduction add from ",
+              code_dir, " failed");
+  entry.plan = std::move(plan);
+  entry.symbolic = std::move(symbolic);
+}
+
+// The all-reduce's element count for `input`: storage bytes over the
+// scalar-type width, the same count the planner passed the plan op.
+int64_t num_elems_of(const at::Tensor& input, spyre_rt::DeviceView src) {
+  return static_cast<int64_t>(src.size.raw) /
+         static_cast<int64_t>(input.element_size());
+}
+
 // spyre-comms' AllReduce_PairwisePow2: in the round of `step`, this rank sends
-// its running sum to rank ^ step, waits for that partner's, and adds it to its
-// own. The partner of each round is another rank, so each round's message
-// lands in its own slot of this collective's parity.
-const at::Tensor& all_reduce_sum(const at::Tensor& input) {
+// its running sum to rank ^ step, waits for that partner's, and adds the
+// partner's to its own in place — the compiled elementwise add, launched as
+// add(input, slot, input). The partner of each round is another rank, so each
+// round's message lands in its own slot of this collective's parity. The add
+// writes the input, so the running sum never leaves the input's storage and
+// there is no final copy.
+const at::Tensor& all_reduce_sum(const at::Tensor& input,
+                                 KernelPlanEntry& kernel) {
   auto& w = world();
   const auto parity = next_parity();
   auto stream = getCurrentStream(input.device());
   auto& rt = runtime();
-  at::Tensor acc = input;
+  const auto src = whole_storage(input, "all_reduce");
   for (int step = 1; step < w.size; step *= 2) {
     const auto partner = static_cast<uint8_t>(w.rank ^ step);
-    const auto src = whole_storage(acc, "all_reduce");
     stream.tpSend(rt, partner, parity, src);
     stream.tpWaitFor(rt, partner, parity);
-    acc = at::add(acc, slot_tensor(partner, parity, acc, src.size.raw));
+    launchJobPlan(
+        *kernel.plan,
+        {input, slot_tensor(partner, parity, input, src.size.raw), input},
+        stream, kernel.symbolic);
   }
-  input.copy_(acc);
   return input;
+}
+
+// The eager c10d entry: reserve and compile on first use, then the same
+// enqueue-only body.
+const at::Tensor& all_reduce_sum(const at::Tensor& input) {
+  const auto src = whole_storage(input, "all_reduce");
+  auto& kernel = reserve_kernel_plan(input.scalar_type(),
+                                     num_elems_of(input, src));
+  ensure_kernel_compiled(kernel);
+  return all_reduce_sum(input, kernel);
 }
 
 at::Tensor all_gather(const at::Tensor& input) {
@@ -274,11 +406,16 @@ at::Tensor all_gather(const at::Tensor& input) {
 
 // ---- the compiled path's ops (the same schemas as spyre_distributed.cpp) --
 
-int64_t allreduce_plan(int64_t, int64_t, const std::string& reduce_op,
-                       const std::string&) {
+int64_t allreduce_plan(int64_t num_elems, int64_t dtype_code,
+                       const std::string& reduce_op, const std::string&) {
   TORCH_CHECK(reduce_op == "sum", "spyreccl all_reduce: only sum, got ",
               reduce_op);
-  return 0;
+  // Reserves the reduction add's entry and hands back its handle. The
+  // wrapper runs this once at graph load, while the graph is still being
+  // compiled — no kernel is compiled here; the first run does that.
+  return reserve_kernel_plan(static_cast<c10::ScalarType>(dtype_code),
+                             num_elems)
+      .handle;
 }
 int64_t allgather_plan(int64_t, int64_t, int64_t, const std::string&) {
   return 0;
@@ -290,8 +427,16 @@ int64_t reducescatter_plan(int64_t, int64_t, int64_t, const std::string&,
                            const std::string&) {
   refuse("reduce_scatter");
 }
-at::Tensor allreduce_run(const at::Tensor& input, int64_t) {
-  return all_reduce_sum(input);
+at::Tensor allreduce_run(const at::Tensor& input, int64_t plan_handle) {
+  const auto src = whole_storage(input, "all_reduce");
+  auto& kernel = reserve_kernel_plan(input.scalar_type(),
+                                     num_elems_of(input, src));
+  TORCH_CHECK(kernel.handle == plan_handle,
+              "spyreccl all_reduce: plan handle ", plan_handle,
+              " does not name this input's plan (handle ", kernel.handle,
+              "); the wrapper planned a different element count or dtype");
+  ensure_kernel_compiled(kernel);
+  return all_reduce_sum(input, kernel);
 }
 at::Tensor allgather_run(const at::Tensor& input, int64_t, int64_t group_size) {
   TORCH_CHECK(group_size == world().size, "spyreccl all_gather: group_size ",
